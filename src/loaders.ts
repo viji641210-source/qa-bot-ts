@@ -1,8 +1,22 @@
 import path from "node:path";
 import fs from "node:fs/promises";
 import { Document } from "@langchain/core/documents";
+import { DocumentSource } from "./types.js";
 
 const loaderCache = new Map<string, any>();
+
+// Track loaded files to avoid duplicates in a single request
+const loadedFiles = new Set<string>();
+
+interface LoadedDocument {
+  content: string;
+  metadata: {
+    source?: string;
+    type?: string;
+    size?: number;
+    [key: string]: unknown;
+  };
+}
 
 async function getLoader(type: string) {
   if (!loaderCache.has(type)) {
@@ -20,8 +34,31 @@ async function getLoader(type: string) {
   return loaderCache.get(type);
 }
 
-export async function loadDocumentToString(filePath: string): Promise<string> {
+async function loadSingleDocument(source: DocumentSource): Promise<LoadedDocument> {
+  // Handle direct text input
+  if (source.text) {
+    return {
+      content: source.text.trim(),
+      metadata: {
+        type: "text",
+        size: source.text.length,
+        ...source.metadata
+      }
+    };
+  }
+
+  if (!source.path) {
+    throw new Error("Document source must have either text or path");
+  }
+
+  const filePath = source.path;
   const ext = path.extname(filePath).toLowerCase();
+
+  // Skip if already loaded in this session
+  if (loadedFiles.has(filePath)) {
+    throw new Error(`File ${filePath} was already loaded in this request`);
+  }
+  loadedFiles.add(filePath);
 
   try {
     if (ext === ".pdf") {
@@ -57,7 +94,15 @@ export async function loadDocumentToString(filePath: string): Promise<string> {
 
       // Normalize CRLF -> LF and collapse >2 consecutive newlines to two newlines
       const normalized = raw.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n");
-      return normalized.trim();
+      return {
+        content: normalized.trim(),
+        metadata: {
+          source: filePath,
+          type: "txt",
+          size: stats.size,
+          ...source.metadata
+        }
+      };
     }
 
     // CSV handling: convert CSV into a human-readable text table (simple parser)
@@ -103,7 +148,16 @@ export async function loadDocumentToString(filePath: string): Promise<string> {
       }
 
       const lines = parseCSV(raw);
-      if (lines.length === 0) return '';
+      if (lines.length === 0) return {
+        content: '',
+        metadata: {
+          source: filePath,
+          type: 'csv',
+          size: stats.size,
+          rows: 0,
+          ...source.metadata
+        }
+      };
 
       // Split top line by commas (simple split, handles quoted fields already flattened)
       const header = lines[0].split(',').map(h => h.trim().replace(/^"|"$/g, ''));
@@ -124,7 +178,18 @@ export async function loadDocumentToString(filePath: string): Promise<string> {
 
       // Prepend header as a note
       const out = [`CSV Table (header: ${header.join(', ')})`, '---', ...bodies].join('\n');
-      return out.trim();
+      return {
+        content: out.trim(),
+        metadata: {
+          source: filePath,
+          type: 'csv',
+          size: stats.size,
+          totalRows: lines.length - 1,
+          shownRows: rowsToShow,
+          headers: header,
+          ...source.metadata
+        }
+      };
     }
 
     // Plain text fallback for other/unknown extensions (optimized for large files)
@@ -136,11 +201,60 @@ export async function loadDocumentToString(filePath: string): Promise<string> {
       console.warn(`Large file loaded: ${filePath} (${(stats.size / 1_000_000).toFixed(2)}MB)`);
     }
     
-    return raw.trim();
+    return {
+      content: raw.trim(),
+      metadata: {
+        source: filePath,
+        type: path.extname(filePath).slice(1) || 'txt',
+        size: stats.size,
+        ...source.metadata
+      }
+    };
     
   } catch (error) {
     throw new Error(
       `Failed to load ${ext} file at ${filePath}: ${error instanceof Error ? error.message : String(error)}`
     );
   }
+}
+
+/**
+ * Load multiple documents and combine them into a single context string.
+ * Each document is separated by clear markers and includes metadata about its source.
+ */
+export async function loadDocuments(sources: DocumentSource[]): Promise<{
+  combinedContent: string;
+  sources: Array<{ path?: string; metadata?: Record<string, unknown> }>;
+}> {
+  // Reset loaded files tracking for this request
+  loadedFiles.clear();
+  
+  const loaded = await Promise.all(
+    sources.map(async (source) => {
+      const doc = await loadSingleDocument(source);
+      return doc;
+    })
+  );
+
+  const combinedContent = loaded
+    .map((doc, i) => {
+      const source = doc.metadata.source ? ` from ${doc.metadata.source}` : '';
+      const type = doc.metadata.type ? ` (${doc.metadata.type})` : '';
+      return `\n=== Document ${i + 1}${source}${type} ===\n\n${doc.content}`;
+    })
+    .join('\n\n');
+
+  return {
+    combinedContent: combinedContent.trim(),
+    sources: loaded.map(doc => ({
+      path: doc.metadata.source as string | undefined,
+      metadata: doc.metadata
+    }))
+  };
+}
+
+// Legacy support for single file loading
+export async function loadDocumentToString(filePath: string): Promise<string> {
+  const { combinedContent } = await loadDocuments([{ path: filePath }]);
+  return combinedContent;
 }
